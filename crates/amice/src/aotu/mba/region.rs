@@ -33,7 +33,8 @@ fn operand(inst: InstructionValue<'_>, index: u32) -> IntValue<'_> {
 fn float_allowed(module: &Module<'_>, function: FunctionValue<'_>) -> bool {
     let target = module.get_triple();
     let triple = target.as_str().to_string_lossy();
-    if !(triple.starts_with("x86_64-") || triple.starts_with("aarch64-")) {
+    // Apple spells the AArch64 triple "arm64-apple-...".
+    if !(triple.starts_with("x86_64-") || triple.starts_with("aarch64-") || triple.starts_with("arm64-")) {
         return false;
     }
     for name in ["strictfp", "noimplicitfloat", "naked"] {
