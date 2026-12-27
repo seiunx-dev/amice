@@ -10,8 +10,11 @@
 //! 不支持的函数不能被半改写。`prepare_virtualization` 之前的检查、translator 的 `bail!`、
 //! profile verifier 的错误都会被 pass 捕获为 safe-skip，原函数保持不变。
 
+mod alloca_frame;
 mod runtime;
+mod three_way_compare;
 mod translator;
+mod wide_call;
 
 use crate::config::{Config, VmVirtualizeConfig};
 use crate::pass_registry::{AmiceFunctionPass, AmicePass, AmicePassFlag};
@@ -137,18 +140,62 @@ fn prepare_virtualization<'ctx>(
     }
     verify_profile(&profile)?;
 
+    let translate = |module: &mut Module<'ctx>, function: FunctionValue<'ctx>| {
+        translator::translate_function(
+            module,
+            function,
+            &profile.abi,
+            &profile.lowering,
+            &profile.isa,
+            profile.runtime.emit_markers,
+        )
+    };
+    // A function the translator rejects for one of the reasons below is rewritten and tried
+    // again. Each rewrite is first applied to a clone: a function that still does not
+    // translate must stay as it was.
+    let mut rewrites: Vec<Rewrite> = Vec::new();
+    let mut result = translate(module, function);
+    let translation = loop {
+        let err = match result {
+            Ok(translation) => break translation,
+            Err(err) => err,
+        };
+        let Some(rewrite) = Rewrite::ALL
+            .into_iter()
+            .find(|rewrite| cfg.rewrite_to_fit && !rewrites.contains(rewrite) && rewrite.helps(&err))
+        else {
+            return Err(err);
+        };
+        // Kept in declaration order, so that the value frame also takes in what the other
+        // rewrites put on the stack.
+        rewrites.push(rewrite);
+        rewrites.sort();
+
+        let clone = function.clone_definition().context("failed to clone the function")?;
+        let dry_run = rewrites
+            .iter()
+            .try_for_each(|rewrite| rewrite.apply(module, clone))
+            .and_then(|()| translate(module, clone).map(|_| ()));
+        // SAFETY: the clone was created above, has no uses, and the translation that
+        // referred to it has been dropped.
+        unsafe { clone.delete() };
+        wide_call::remove_unused_thunks(module);
+        result = match dry_run {
+            Ok(()) => {
+                rewrites
+                    .iter()
+                    .try_for_each(|rewrite| rewrite.apply(module, function))?;
+                debug!("rewrote {:?} for the VM: {rewrites:?}", function.get_name());
+                Ok(translate(module, function)?)
+            },
+            Err(retry) => Err(retry.context(format!("after {rewrites:?}"))),
+        };
+    };
     let translator::VmTranslation {
         function: vm_function,
         signature,
         native_calls,
-    } = translator::translate_function(
-        module,
-        function,
-        &profile.abi,
-        &profile.lowering,
-        &profile.isa,
-        profile.runtime.emit_markers,
-    )?;
+    } = translation;
     ensure_abi_covers_signature(&profile, &signature)?;
     if cfg.dump_lowering {
         debug!("lowering for {:?}: {vm_function:#?}", function.get_name());
@@ -330,6 +377,53 @@ fn apply_descriptor_group<'ctx>(
     }
 
     Ok(())
+}
+
+/// Rewrites that make a function fit the translator without changing what it computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rewrite {
+    /// Expand `llvm.ucmp` / `llvm.scmp`, for which the VM has no handler.
+    ThreeWayCompares,
+    /// Pass the arguments of calls with more than eight of them through a native thunk.
+    WideCalls,
+    /// Keep values that live across blocks, and all static allocas, in one stack frame.
+    /// Each of them otherwise holds a VM register for the whole function.
+    ValueFrame,
+}
+
+impl Rewrite {
+    const ALL: [Rewrite; 3] = [Rewrite::ThreeWayCompares, Rewrite::WideCalls, Rewrite::ValueFrame];
+
+    fn helps(self, err: &anyhow::Error) -> bool {
+        let message = format!("{err:#}");
+        match self {
+            Rewrite::ThreeWayCompares => message.contains("llvm.ucmp.") || message.contains("llvm.scmp."),
+            Rewrite::WideCalls => message.contains("call argument slots are supported"),
+            Rewrite::ValueFrame => {
+                message.contains("register pressure")
+                    || message.contains("x-register budget")
+                    || message.contains("VM spill frame")
+            },
+        }
+    }
+
+    fn apply<'ctx>(self, module: &Module<'ctx>, function: FunctionValue<'ctx>) -> anyhow::Result<()> {
+        match self {
+            Rewrite::ThreeWayCompares => {
+                three_way_compare::expand_three_way_compares(function);
+            },
+            Rewrite::WideCalls => {
+                wide_call::route_wide_calls(module, function);
+            },
+            Rewrite::ValueFrame => {
+                // SAFETY: `function` is a live definition and no handle to its instructions
+                // is held across this call.
+                unsafe { function.fix_stack() };
+                alloca_frame::merge_static_allocas(module, function)?;
+            },
+        }
+        Ok(())
+    }
 }
 
 fn uses_shared_module_runtime(profile: &ProfilePackage) -> bool {

@@ -24,6 +24,9 @@ pub struct VmVirtualizeConfig {
     pub dump_bytecode: bool,
     /// 通过 debug 日志输出 VM lowering 结果。
     pub dump_lowering: bool,
+    /// Rewrite a function that the translator rejects for a known reason, so that it fits
+    /// the VM, and translate it again.
+    pub rewrite_to_fit: bool,
 }
 
 impl Default for VmVirtualizeConfig {
@@ -35,6 +38,7 @@ impl Default for VmVirtualizeConfig {
             emit_markers: None,
             dump_bytecode: false,
             dump_lowering: false,
+            rewrite_to_fit: true,
         }
     }
 }
@@ -65,6 +69,10 @@ impl EnvOverlay for VmVirtualizeConfig {
 
         if std::env::var("AMICE_VM_DUMP_LOWERING").is_ok() {
             self.dump_lowering = bool_var("AMICE_VM_DUMP_LOWERING", self.dump_lowering);
+        }
+
+        if std::env::var("AMICE_VM_REWRITE_TO_FIT").is_ok() {
+            self.rewrite_to_fit = bool_var("AMICE_VM_REWRITE_TO_FIT", self.rewrite_to_fit);
         }
     }
 }

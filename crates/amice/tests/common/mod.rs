@@ -352,6 +352,7 @@ pub struct ObfuscationConfig {
     pub vm_emit_markers: Option<bool>,
     pub vm_dump_bytecode: Option<bool>,
     pub vm_dump_lowering: Option<bool>,
+    pub vm_rewrite_to_fit: Option<bool>,
 
     // Shuffle blocks
     pub shuffle_blocks: Option<bool>,
@@ -411,6 +412,7 @@ impl ObfuscationConfig {
             vm_emit_markers: None,
             vm_dump_bytecode: None,
             vm_dump_lowering: None,
+            vm_rewrite_to_fit: None,
             shuffle_blocks: Some(false),
             split_basic_block: Some(false),
             split_basic_block_num: None,
@@ -479,6 +481,7 @@ impl ObfuscationConfig {
         set_env_bool!(cmd, "AMICE_VM_EMIT_MARKERS", self.vm_emit_markers);
         set_env_bool!(cmd, "AMICE_VM_DUMP_BYTECODE", self.vm_dump_bytecode);
         set_env_bool!(cmd, "AMICE_VM_DUMP_LOWERING", self.vm_dump_lowering);
+        set_env_bool!(cmd, "AMICE_VM_REWRITE_TO_FIT", self.vm_rewrite_to_fit);
 
         // Shuffle blocks
         set_env_bool!(cmd, "AMICE_SHUFFLE_BLOCKS", self.shuffle_blocks);

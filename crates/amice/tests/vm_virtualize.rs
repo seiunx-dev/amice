@@ -32724,3 +32724,261 @@ int main(void) {
         "the function should be virtualized:\n{stderr}"
     );
 }
+
+/// Forty values that live across blocks: more than the VM has registers.
+fn fit_frame_fixture() -> (String, &'static str) {
+    let mut body = String::new();
+    for index in 0..40 {
+        let line = match index % 3 {
+            0 => format!("  %v{index} = mul i64 %seed, {}\n", index * 3 + 1),
+            1 => format!("  %v{index} = add i64 %seed, {}\n", index * 5 + 2),
+            _ => format!("  %v{index} = xor i64 %seed, {}\n", index * 7 + 3),
+        };
+        body.push_str(&line);
+    }
+    let mut tail = String::from("  %w0 = add i64 %p, %v39\n");
+    for index in 1..40 {
+        tail.push_str(&format!(
+            "  %m{index} = mul i64 %w{prev}, 31\n  %w{index} = add i64 %m{index}, %v{source}\n",
+            prev = index - 1,
+            source = 39 - index
+        ));
+    }
+    let ir = format!(
+        r#"; ModuleID = 'fit_frame'
+source_filename = "fit_frame.ll"
+
+declare i64 @fit_frame_helper(i64)
+
+define i64 @fit_frame(i64 %seed, i64 %flag) {{
+entry:
+{body}  %left_side = icmp ne i64 %flag, 0
+  br i1 %left_side, label %left, label %right
+
+left:
+  %l = call i64 @fit_frame_helper(i64 %v0)
+  br label %join
+
+right:
+  %r = call i64 @fit_frame_helper(i64 %v1)
+  br label %join
+
+join:
+  %p = phi i64 [ %l, %left ], [ %r, %right ]
+{tail}  ret i64 %w39
+}}
+"#
+    );
+    let harness = r#"#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+uint64_t fit_frame_helper(uint64_t x) {
+    return (x * 2654435761u) ^ 0x9e3779b97f4a7c15ull;
+}
+
+uint64_t fit_frame(uint64_t seed, uint64_t flag);
+
+int main(void) {
+    printf("%016" PRIx64 " %016" PRIx64 "\n", fit_frame(0x123456789abcdef0ULL, 0), fit_frame(0x0fedcba987654321ULL, 1));
+    return 0;
+}
+"#;
+    (ir, harness)
+}
+
+#[test]
+#[serial]
+fn test_vm_virtualize_fit_moves_cross_block_values_into_a_frame() {
+    let (ir, harness) = fit_frame_fixture();
+    let (stderr, ir) = assert_virtualized_matches_baseline("fit_frame", &ir, harness, vm_virtualize_config());
+    assert!(
+        stderr.contains(r#"rewrote "fit_frame" for the VM: [ValueFrame]"#),
+        "the function should be rewritten to use a value frame:\n{stderr}"
+    );
+    assert!(
+        ir.contains(".amice.vm.bytecode.fit_frame"),
+        "the function should be virtualized:\n{stderr}"
+    );
+}
+
+#[test]
+#[serial]
+fn test_vm_virtualize_fit_can_be_disabled() {
+    let (ir, harness) = fit_frame_fixture();
+    let mut config = vm_virtualize_config();
+    config.vm_rewrite_to_fit = Some(false);
+    let (stderr, ir) = assert_virtualized_matches_baseline("fit_frame_disabled", &ir, harness, config);
+    assert!(
+        stderr.contains(r#"skip function "fit_frame""#) && !stderr.contains("rewrote"),
+        "the function should be skipped without a rewrite:\n{stderr}"
+    );
+    assert!(
+        ir.contains("%p = phi i64") && !ir.contains(".amice.vm.bytecode.fit_frame"),
+        "a skipped function should keep its body:\n{ir}"
+    );
+}
+
+#[test]
+#[serial]
+fn test_vm_virtualize_fit_expands_three_way_compares() {
+    // llvm.ucmp and llvm.scmp exist since LLVM 19.
+    if llvm_major(&llvm_config()) < 19 {
+        return;
+    }
+    let ir = r#"; ModuleID = 'fit_compare'
+source_filename = "fit_compare.ll"
+
+declare i8 @llvm.ucmp.i8.i64(i64, i64)
+declare i8 @llvm.scmp.i8.i64(i64, i64)
+
+define i64 @fit_compare(i64 %a, i64 %b) {
+entry:
+  %u = call i8 @llvm.ucmp.i8.i64(i64 %a, i64 %b)
+  %s = call i8 @llvm.scmp.i8.i64(i64 %a, i64 %b)
+  %wide_u = sext i8 %u to i64
+  %wide_s = sext i8 %s to i64
+  %high = mul i64 %wide_u, 16
+  %sum = add i64 %high, %wide_s
+  ret i64 %sum
+}
+"#;
+    let harness = r#"#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+int64_t fit_compare(int64_t a, int64_t b);
+
+int main(void) {
+    printf("%" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 "\n", fit_compare(1, 2), fit_compare(2, 1),
+           fit_compare(3, 3), fit_compare(-1, 1), fit_compare(1, -1));
+    return 0;
+}
+"#;
+    let (stderr, ir) = assert_virtualized_matches_baseline("fit_compare", ir, harness, vm_virtualize_config());
+    assert!(
+        stderr.contains(r#"rewrote "fit_compare" for the VM: [ThreeWayCompares]"#),
+        "the compares should be expanded:\n{stderr}"
+    );
+    assert!(
+        ir.contains(".amice.vm.bytecode.fit_compare"),
+        "the function should be virtualized:\n{stderr}"
+    );
+}
+
+const FIT_WIDE_HARNESS: &str = r#"#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+uint64_t fit_sum10(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+                   uint64_t a7, uint64_t a8, uint64_t a9) {
+    return a0 + 3 * a1 + 5 * a2 + 7 * a3 + 11 * a4 + 13 * a5 + 17 * a6 + 19 * a7 + 23 * a8 + 29 * a9;
+}
+
+void fit_store9(uint64_t *out, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+                uint64_t a7, uint64_t a8) {
+    *out = a1 ^ (a2 << 1) ^ (a3 << 2) ^ (a4 << 3) ^ (a5 << 4) ^ (a6 << 5) ^ (a7 << 6) ^ (a8 << 7);
+}
+
+static uint64_t fit_weigh9(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+                           uint64_t a6, uint64_t a7, uint64_t a8) {
+    return a0 - 2 * a1 + 3 * a2 - 4 * a3 + 5 * a4 - 6 * a5 + 7 * a6 - 8 * a7 + 9 * a8;
+}
+
+typedef uint64_t (*fit_fn9)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                            uint64_t);
+uint64_t fit_wide(uint64_t a, uint64_t b, fit_fn9 fn);
+
+int main(void) {
+    printf("%016" PRIx64 " %016" PRIx64 "\n", fit_wide(0x1234, 0x9876, fit_weigh9),
+           fit_wide(0x0fedcba987654321ULL, 7, fit_weigh9));
+    return 0;
+}
+"#;
+
+#[test]
+#[serial]
+fn test_vm_virtualize_fit_routes_wide_calls_through_thunks() {
+    // The result of one wide call is an argument of the next two.
+    let ir = r#"; ModuleID = 'fit_wide'
+source_filename = "fit_wide.ll"
+
+declare i64 @fit_sum10(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)
+declare void @fit_store9(ptr, i64, i64, i64, i64, i64, i64, i64, i64)
+
+define i64 @fit_wide(i64 %a, i64 %b, ptr %fn) {
+entry:
+  %slot = alloca i64, align 8
+  %c = add i64 %a, %b
+  %d = xor i64 %a, %b
+  %x = call i64 @fit_sum10(i64 %a, i64 %b, i64 %c, i64 %d, i64 5, i64 %a, i64 %b, i64 %c, i64 %d, i64 10)
+  call void @fit_store9(ptr %slot, i64 %x, i64 %a, i64 %b, i64 %c, i64 %d, i64 7, i64 8, i64 9)
+  %y = load i64, ptr %slot, align 8
+  %z = call i64 %fn(i64 %y, i64 %x, i64 %a, i64 %b, i64 %c, i64 %d, i64 1, i64 2, i64 3)
+  ret i64 %z
+}
+"#;
+    let (stderr, ir) = assert_virtualized_matches_baseline("fit_wide", ir, FIT_WIDE_HARNESS, vm_virtualize_config());
+    assert!(
+        stderr.contains(r#"rewrote "fit_wide" for the VM: [WideCalls]"#),
+        "the wide calls should be routed through thunks:\n{stderr}"
+    );
+    assert!(
+        ir.contains(".amice.vm.bytecode.fit_wide"),
+        "the function should be virtualized:\n{stderr}"
+    );
+    assert_eq!(
+        ir.lines()
+            .filter(|line| line.starts_with("define internal") && line.contains("@amice_vm_wide_call"))
+            .count(),
+        3,
+        "each wide call needs an internal thunk:\n{ir}"
+    );
+}
+
+#[test]
+#[serial]
+fn test_vm_virtualize_fit_discards_a_rewrite_that_does_not_help() {
+    // Reading the frame address stays unsupported after the wide call has been routed.
+    let ir = r#"; ModuleID = 'fit_discard'
+source_filename = "fit_discard.ll"
+
+declare i64 @fit_sum10(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)
+declare ptr @llvm.frameaddress.p0(i32)
+
+define i64 @fit_discard(i64 %a, i64 %b) {
+entry:
+  %x = call i64 @fit_sum10(i64 %a, i64 %b, i64 %a, i64 %b, i64 %a, i64 %b, i64 %a, i64 %b, i64 %a, i64 %b)
+  %frame = call ptr @llvm.frameaddress.p0(i32 0)
+  %has_frame = icmp ne ptr %frame, null
+  %one = zext i1 %has_frame to i64
+  %result = add i64 %x, %one
+  ret i64 %result
+}
+"#;
+    let harness = r#"#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+uint64_t fit_sum10(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6,
+                   uint64_t a7, uint64_t a8, uint64_t a9) {
+    return a0 + 3 * a1 + 5 * a2 + 7 * a3 + 11 * a4 + 13 * a5 + 17 * a6 + 19 * a7 + 23 * a8 + 29 * a9;
+}
+
+uint64_t fit_discard(uint64_t a, uint64_t b);
+
+int main(void) {
+    printf("%016" PRIx64 "\n", fit_discard(0x123456789abcdef0ULL, 0x0fedcba987654321ULL));
+    return 0;
+}
+"#;
+    let (stderr, ir) = assert_virtualized_matches_baseline("fit_discard", ir, harness, vm_virtualize_config());
+    assert!(
+        stderr.contains(r#"skip function "fit_discard""#) && stderr.contains("after [WideCalls]"),
+        "the function should be skipped after the rewrite was tried:\n{stderr}"
+    );
+    assert!(
+        ir.contains("call i64 @fit_sum10(i64 %a, i64 %b,") && !ir.contains("amice_vm_wide_call"),
+        "a skipped function should keep its body and leave no thunk behind:\n{ir}"
+    );
+}

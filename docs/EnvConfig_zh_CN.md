@@ -165,6 +165,7 @@ $env:AMICE_VM_FLATTEN_SEED = "42"
 | AMICE_VM_EMIT_MARKERS  | 生成 `AMICEVMP` bytecode magic、`AMICE_VMP_RUNTIME_BYTECODE`、`.amice.vm.meta.*` 和可读 bytecode 符号等稳定 VMP 测试/调试 marker；生产环境保持关闭。 | false                     |
 | AMICE_VM_DUMP_BYTECODE | 通过 debug 日志输出编码后的 VM bytecode                                                                          | false                     |
 | AMICE_VM_DUMP_LOWERING | 通过 debug 日志输出 LLVM IR 到 VM IR 的 lowering 结果                                                            | false                     |
+| AMICE_VM_REWRITE_TO_FIT | 翻译器因已知原因拒绝某个函数时（活跃值过多、调用参数超过 8 个、`llvm.ucmp`/`llvm.scmp`），先改写该函数再重新翻译；改写后仍不能翻译的函数保持原样 | true |
 
 ## 控制流平坦化
 

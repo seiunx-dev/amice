@@ -164,6 +164,7 @@ Source code: `crates/amice/src/aotu/vm_virtualize`
 | AMICE_VM_EMIT_MARKERS   | Emit stable VMP test/debug markers such as `AMICEVMP` bytecode magic, `AMICE_VMP_RUNTIME_BYTECODE`, `.amice.vm.meta.*`, and readable bytecode symbols. Keep disabled for production. | false                           |
 | AMICE_VM_DUMP_BYTECODE  | Dump encoded VM bytecode through debug logs                                                       | false                           |
 | AMICE_VM_DUMP_LOWERING  | Dump LLVM IR to VM IR lowering through debug logs                                                 | false                           |
+| AMICE_VM_REWRITE_TO_FIT | Rewrite a function the translator rejects for a known reason (too many live values, a call with more than eight arguments, `llvm.ucmp`/`llvm.scmp`) and translate it again. A function that still does not fit is left unchanged | true |
 
 ## Control Flow Flattening
 
