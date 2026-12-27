@@ -32514,3 +32514,213 @@ int main(void) {
     let ir = std::fs::read_to_string(virtualized_ir).expect("virtualized Rust LLVM IR should be readable");
     assert!(ir.contains(".amice.vm.bytecode.vm_rust_mix"));
 }
+
+/// Builds `ir` natively and virtualized with the C `harness`, checks that both print the
+/// same, and returns the plugin log and the virtualized IR.
+fn assert_virtualized_matches_baseline(
+    name: &str,
+    ir: &str,
+    harness: &str,
+    config: ObfuscationConfig,
+) -> (String, String) {
+    ensure_plugin_built();
+
+    std::fs::create_dir_all(output_dir()).expect("test output dir should be creatable");
+    let ir_source = output_dir().join(format!("{name}.input.ll"));
+    std::fs::write(&ir_source, ir).expect("IR fixture should be writable");
+    let harness_source = output_dir().join(format!("{name}_harness.c"));
+    std::fs::write(&harness_source, harness).expect("C harness should be writable");
+
+    let baseline = compile_ir_with_c_harness(&ir_source, &harness_source, &format!("{name}_baseline"));
+    baseline.assert_success();
+    let baseline_output = baseline.run();
+    baseline_output.assert_success();
+
+    let (virtualized_ir, output) =
+        optimize_ir_with_plugin_debug_pipeline(&ir_source, &format!("{name}.ll"), "default<O0>", config);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_success(output);
+
+    let virtualized = compile_ir_with_c_harness(&virtualized_ir, &harness_source, name);
+    virtualized.assert_success();
+    let virtualized_output = virtualized.run();
+    virtualized_output.assert_success();
+    assert_eq!(baseline_output.stdout(), virtualized_output.stdout(), "{stderr}");
+
+    let ir = std::fs::read_to_string(virtualized_ir).expect("virtualized IR should be readable");
+    (stderr, ir)
+}
+
+#[test]
+#[serial]
+fn test_vm_virtualize_inline_memory_copy_reuses_registers() {
+    let mut body = String::new();
+    for index in 0..12 {
+        body.push_str(&format!("  %v{index} = add i64 %seed, {}\n", index * 9 + 1));
+    }
+    let mut tail = String::from("  %w0 = add i64 %v0, 1\n");
+    for index in 1..12 {
+        tail.push_str(&format!(
+            "  %m{index} = mul i64 %w{prev}, 33\n  %w{index} = xor i64 %m{index}, %v{index}\n",
+            prev = index - 1
+        ));
+    }
+    let ir = format!(
+        r#"; ModuleID = 'vm_copy_registers'
+source_filename = "vm_copy_registers.ll"
+
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)
+
+define i64 @vm_copy_registers(ptr %src, ptr %dst, i64 %seed, i64 %flag) {{
+entry:
+{body}  %copying = icmp ne i64 %flag, 0
+  br i1 %copying, label %copy, label %move
+
+copy:
+  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %dst, ptr align 1 %src, i64 64, i1 false)
+  br label %done
+
+move:
+  %shifted = getelementptr inbounds i8, ptr %src, i64 8
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %shifted, ptr align 1 %src, i64 56, i1 false)
+  br label %done
+
+done:
+{tail}  ret i64 %w11
+}}
+"#
+    );
+    let harness = r#"#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+uint64_t vm_copy_registers(uint8_t *src, uint8_t *dst, uint64_t seed, uint64_t flag);
+
+static uint64_t digest(const uint8_t *bytes) {
+    uint64_t hash = 1469598103934665603ull;
+    for (int index = 0; index < 64; index++) {
+        hash = (hash ^ bytes[index]) * 1099511628211ull;
+    }
+    return hash;
+}
+
+int main(void) {
+    uint8_t src[64];
+    uint8_t dst[64] = {0};
+    for (int index = 0; index < 64; index++) {
+        src[index] = (uint8_t)(index * 7 + 3);
+    }
+    uint64_t copied = vm_copy_registers(src, dst, 0x1234, 1);
+    printf("%016" PRIx64 " %016" PRIx64 "\n", copied, digest(dst));
+    uint64_t moved = vm_copy_registers(src, dst, 0x5678, 0);
+    printf("%016" PRIx64 " %016" PRIx64 "\n", moved, digest(src));
+    return 0;
+}
+"#;
+    let (stderr, ir) = assert_virtualized_matches_baseline("vm_copy_registers", &ir, harness, vm_virtualize_config());
+    assert!(
+        !stderr.contains("skip function") && !stderr.contains("rewrote"),
+        "the copies should fit the register budget as they are:\n{stderr}"
+    );
+    assert!(
+        ir.contains(".amice.vm.bytecode.vm_copy_registers"),
+        "the function should be virtualized:\n{stderr}"
+    );
+}
+
+#[test]
+#[serial]
+fn test_vm_virtualize_constant_geps_release_their_registers() {
+    let mut body = String::new();
+    for index in 0..48 {
+        body.push_str(&format!(
+            "  %p{index} = getelementptr inbounds i8, ptr %buffer, i64 {index}\n  %t{index} = add i64 %seed, {}\n  %b{index} = trunc i64 %t{index} to i8\n  store i8 %b{index}, ptr %p{index}, align 1\n",
+            index * 13 + 5
+        ));
+    }
+    let ir = format!(
+        r#"; ModuleID = 'vm_gep_registers'
+source_filename = "vm_gep_registers.ll"
+
+declare i64 @vm_gep_registers_digest(ptr)
+
+define i64 @vm_gep_registers(i64 %seed) {{
+entry:
+  %buffer = alloca [48 x i8], align 1
+{body}  %digest = call i64 @vm_gep_registers_digest(ptr %buffer)
+  ret i64 %digest
+}}
+"#
+    );
+    let harness = r#"#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+uint64_t vm_gep_registers_digest(const uint8_t *bytes) {
+    uint64_t hash = 1469598103934665603ull;
+    for (int index = 0; index < 48; index++) {
+        hash = (hash ^ bytes[index]) * 1099511628211ull;
+    }
+    return hash;
+}
+
+uint64_t vm_gep_registers(uint64_t seed);
+
+int main(void) {
+    printf("%016" PRIx64 " %016" PRIx64 "\n", vm_gep_registers(1), vm_gep_registers(0xfedcba9876543210ULL));
+    return 0;
+}
+"#;
+    let (stderr, ir) = assert_virtualized_matches_baseline("vm_gep_registers", &ir, harness, vm_virtualize_config());
+    assert!(
+        !stderr.contains("skip function") && !stderr.contains("rewrote"),
+        "forty-eight block-local addresses should fit the register budget:\n{stderr}"
+    );
+    assert!(
+        ir.contains(".amice.vm.bytecode.vm_gep_registers"),
+        "the function should be virtualized:\n{stderr}"
+    );
+}
+
+#[test]
+#[serial]
+fn test_vm_virtualize_keeps_a_block_local_callee_until_its_call() {
+    let ir = r#"; ModuleID = 'vm_local_callee'
+source_filename = "vm_local_callee.ll"
+
+define i64 @vm_local_callee(ptr %table, i64 %a) {
+entry:
+  %callee = load ptr, ptr %table, align 8
+  %doubled = shl i64 %a, 1
+  %result = call i64 %callee(i64 %doubled)
+  ret i64 %result
+}
+"#;
+    let harness = r#"#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+static uint64_t vm_local_callee_target(uint64_t x) {
+    return x * 0x9e3779b97f4a7c15ull + 7;
+}
+
+typedef uint64_t (*vm_local_fn)(uint64_t);
+uint64_t vm_local_callee(vm_local_fn *table, uint64_t a);
+
+int main(void) {
+    vm_local_fn table[1] = {vm_local_callee_target};
+    printf("%016" PRIx64 "\n", vm_local_callee(table, 0x123456789abcdefULL));
+    return 0;
+}
+"#;
+    let (stderr, ir) = assert_virtualized_matches_baseline("vm_local_callee", ir, harness, vm_virtualize_config());
+    assert!(
+        !stderr.contains("skip function"),
+        "the indirect call should be virtualized:\n{stderr}"
+    );
+    assert!(
+        ir.contains(".amice.vm.bytecode.vm_local_callee"),
+        "the function should be virtualized:\n{stderr}"
+    );
+}

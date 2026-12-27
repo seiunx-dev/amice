@@ -2299,6 +2299,9 @@ struct FunctionLowerer<'m, 'ctx, 'profile> {
     temporary_regs: Vec<u8>,
     // 函数是否包含 native call；无调用函数不再预留 native_call ABI 寄存器跨度。
     has_native_calls: bool,
+    // Whether the function calls llvm.objectsize. Only then does a GEP keep its offset in a
+    // register of its own for the rest of the function.
+    tracks_object_sizes: bool,
     // translator 溢出帧：分配失败时把 block-local 值按 8 字节槽存入帧并释放寄存器，
     // 使用点经 materialize_value load 回临时。帧 alloca 首次溢出时前插到函数入口。
     spill_frame_base: Option<u8>,
@@ -2312,6 +2315,7 @@ struct FunctionLowerer<'m, 'ctx, 'profile> {
     spill_protected_regs: HashSet<u8>,
     // 分配失败诊断用：当前正在 lowering 的 LLVM opcode。
     current_opcode: Option<InstructionOpcode>,
+    current_instruction: Option<InstructionValue<'ctx>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2766,6 +2770,7 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
             reuse_plan: None,
             temporary_regs: Vec::new(),
             has_native_calls,
+            tracks_object_sizes: function_calls_objectsize(function),
             spill_frame_base: None,
             spill_frame_scratch: None,
             spill_slots_used: vec![false; SPILL_FRAME_SLOTS],
@@ -2773,6 +2778,7 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
             spill_protected_values: HashSet::new(),
             spill_protected_regs: HashSet::new(),
             current_opcode: None,
+            current_instruction: None,
         })
     }
 
@@ -2935,6 +2941,7 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
 
     fn begin_instruction(&mut self, instruction: InstructionValue<'ctx>) -> anyhow::Result<()> {
         self.current_opcode = Some(instruction.get_opcode());
+        self.current_instruction = Some(instruction);
         // 当前指令的操作数与结果在整个 lowering 期间以原始寄存器形式被 emit 路径持有，
         // 把它们排除出溢出受害者候选，避免寄存器中途被复用。
         let mut protected = instruction_value_operands(instruction)
@@ -3000,6 +3007,7 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
         self.spill_protected_values.clear();
         self.spill_protected_regs.clear();
         self.current_opcode = None;
+        self.current_instruction = None;
         Ok(())
     }
 
@@ -3291,17 +3299,22 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
     fn register_pressure_context(&self) -> String {
         let (vreg_count, free) = self.builder.register_state();
         let used_slots = self.spill_slots_used.iter().filter(|used| **used).count();
+        let pinned = self.reuse_plan.as_ref().map_or(0, |plan| plan.pinned_values.len());
         format!(
-            "register pressure while lowering {:?}: values={} aggregates={} temps={} spilled={} used_spill_slots={} vregs={} free={}",
+            "register pressure while lowering {:?}: values={} pinned={} aggregates={} temps={} spilled={} used_spill_slots={} vregs={} free={}",
             self.current_opcode,
             self.values.len(),
+            pinned,
             self.aggregates.len(),
             self.temporary_regs.len(),
             self.spilled_values.len(),
             used_slots,
             vreg_count,
             free
-        )
+        ) + &self
+            .current_instruction
+            .map(|instruction| format!(" at `{}`", instruction.print_to_string().to_string().trim()))
+            .unwrap_or_default()
     }
 
     fn insert_aggregate_value(&mut self, key: ValueKey, binding: AggregateBinding) {
@@ -7695,30 +7708,30 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
         let base_value = gep
             .get_pointer_operand()
             .context("getelementptr has no pointer operand")?;
-        let dynamic_base = if gep_is_inbounds(instruction) {
+        // The offsets retained below serve a later llvm.objectsize on the result. Each of them
+        // holds a register until the function ends, so do not keep them when nothing asks.
+        let tracked = self.tracks_object_sizes && gep_is_inbounds(instruction);
+        let dynamic_base = if tracked {
             self.dynamic_alloca_object(base_value)?
         } else {
             None
         };
-        let dynamic_gep_base = if gep_is_inbounds(instruction) && dynamic_base.is_none() {
+        let dynamic_gep_base = if tracked && dynamic_base.is_none() {
             self.dynamic_alloca_gep_object(base_value)?
         } else {
             None
         };
-        let static_base = if gep_is_inbounds(instruction) && dynamic_base.is_none() && dynamic_gep_base.is_none() {
+        let static_base = if tracked && dynamic_base.is_none() && dynamic_gep_base.is_none() {
             self.static_object_base(base_value)?
         } else {
             None
         };
-        let static_gep_base = if gep_is_inbounds(instruction)
-            && dynamic_base.is_none()
-            && dynamic_gep_base.is_none()
-            && static_base.is_none()
-        {
-            self.dynamic_static_gep_object(base_value)?
-        } else {
-            None
-        };
+        let static_gep_base =
+            if tracked && dynamic_base.is_none() && dynamic_gep_base.is_none() && static_base.is_none() {
+                self.dynamic_static_gep_object(base_value)?
+            } else {
+                None
+            };
         let Some(offset) = gep.accumulate_constant_offset(self.module) else {
             let binding = self.ensure_result_binding(instruction)?;
             let base = self.materialize_value(base_value)?;
@@ -8099,7 +8112,10 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
             bail!("{reason}");
         }
         if callee.get_intrinsic_id() != 0 || callee.is_llvm_function() {
-            bail!("LLVM intrinsic calls are not supported by vm_virtualize");
+            bail!(
+                "LLVM intrinsic calls are not supported by vm_virtualize: {}",
+                callee.get_name().to_string_lossy()
+            );
         }
 
         let target = native_call_target_for_direct_call(callee, instruction)?;
@@ -14543,19 +14559,31 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
             &[("dst", "%addr"), ("base", "%vd"), ("offset", "copy_offset")],
         )?;
 
+        // The operands of llvm.memcpy are equal or do not overlap, so a chunk can be stored
+        // right after it is loaded and two registers serve the whole copy. llvm.memmove has
+        // to read every chunk before the first store. Both reuse one address register.
+        let interleaved = matches!(kind, MemoryIntrinsicKind::Memcpy);
+        let mut address = None;
+        let mut shared_value = None;
         let mut loaded = Vec::new();
         for chunk in memory_copy_chunks(len) {
+            let reg = match shared_value {
+                Some(reg) => reg,
+                None => self.alloc_temporary_vreg()?,
+            };
+            if interleaved {
+                shared_value = Some(reg);
+            }
             let value = ValueBinding {
-                reg: self.alloc_temporary_vreg()?,
+                reg,
                 width: chunk.width,
             };
             let (ptr, action) = if chunk.offset == 0 {
                 (src, &direct_load)
             } else {
-                (
-                    self.emit_memory_intrinsic_gep(rule, &src_gep, "%vs", src, "copy_offset", chunk.offset)?,
-                    &offset_load,
-                )
+                let ptr = self.memory_intrinsic_address(&mut address)?;
+                self.emit_memory_intrinsic_gep_into(rule, &src_gep, "%vs", src, "copy_offset", chunk.offset, ptr)?;
+                (ptr, &offset_load)
             };
             let env = LoweringEnv::new()
                 .binding("%vs", src)
@@ -14563,27 +14591,59 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
                 .binding("%tmp", value)
                 .imm("copy_width", chunk.width as u64);
             self.emit_profile_action(action, &env)?;
-            loaded.push(LoadedMemoryChunk { chunk, value });
+            let chunk = LoadedMemoryChunk { chunk, value };
+            if interleaved {
+                self.store_memory_copy_chunk(rule, &chunk, dst, &direct_store, &offset_store, &dst_gep, &mut address)?;
+            } else {
+                loaded.push(chunk);
+            }
         }
 
-        for loaded in loaded {
-            let (ptr, action) = if loaded.chunk.offset == 0 {
-                (dst, &direct_store)
-            } else {
-                (
-                    self.emit_memory_intrinsic_gep(rule, &dst_gep, "%vd", dst, "copy_offset", loaded.chunk.offset)?,
-                    &offset_store,
-                )
-            };
-            let env = LoweringEnv::new()
-                .binding("%vd", dst)
-                .binding("%addr", ptr)
-                .binding("%tmp", loaded.value)
-                .imm("copy_width", loaded.chunk.width as u64);
-            self.emit_profile_action(action, &env)?;
+        for chunk in loaded {
+            self.store_memory_copy_chunk(rule, &chunk, dst, &direct_store, &offset_store, &dst_gep, &mut address)?;
         }
 
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn store_memory_copy_chunk(
+        &mut self,
+        rule: &str,
+        loaded: &LoadedMemoryChunk,
+        dst: ValueBinding,
+        direct_store: &LoweringAction,
+        offset_store: &LoweringAction,
+        dst_gep: &LoweringAction,
+        address: &mut Option<ValueBinding>,
+    ) -> anyhow::Result<()> {
+        let (ptr, action) = if loaded.chunk.offset == 0 {
+            (dst, direct_store)
+        } else {
+            let ptr = self.memory_intrinsic_address(address)?;
+            self.emit_memory_intrinsic_gep_into(rule, dst_gep, "%vd", dst, "copy_offset", loaded.chunk.offset, ptr)?;
+            (ptr, offset_store)
+        };
+        let env = LoweringEnv::new()
+            .binding("%vd", dst)
+            .binding("%addr", ptr)
+            .binding("%tmp", loaded.value)
+            .imm("copy_width", loaded.chunk.width as u64);
+        self.emit_profile_action(action, &env)
+    }
+
+    /// The register that holds the address of the chunk being copied. Each address is used
+    /// by the load or store that follows it and by nothing else, so one register is enough.
+    fn memory_intrinsic_address(&mut self, address: &mut Option<ValueBinding>) -> anyhow::Result<ValueBinding> {
+        if let Some(address) = *address {
+            return Ok(address);
+        }
+        let binding = ValueBinding {
+            reg: self.alloc_temporary_vreg()?,
+            width: 64,
+        };
+        *address = Some(binding);
+        Ok(binding)
     }
 
     fn lower_dynamic_memory_copy_intrinsic(
@@ -14701,13 +14761,27 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
             reg: self.alloc_temporary_vreg()?,
             width: 64,
         };
+        self.emit_memory_intrinsic_gep_into(rule, action, base_expr, base, offset_expr, offset, ptr)?;
+        Ok(ptr)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_memory_intrinsic_gep_into(
+        &mut self,
+        rule: &str,
+        action: &LoweringAction,
+        base_expr: &str,
+        base: ValueBinding,
+        offset_expr: &str,
+        offset: u64,
+        ptr: ValueBinding,
+    ) -> anyhow::Result<()> {
         let env = LoweringEnv::new()
             .binding(base_expr, base)
             .binding("%addr", ptr)
             .imm(offset_expr, offset);
         self.emit_profile_action(action, &env)
-            .with_context(|| format!("while lowering {rule} offset {offset}"))?;
-        Ok(ptr)
+            .with_context(|| format!("while lowering {rule} offset {offset}"))
     }
 
     fn extend_vp_strided_stride(&mut self, rule: &str, stride: ValueBinding) -> anyhow::Result<ValueBinding> {
@@ -17772,7 +17846,8 @@ impl<'m, 'ctx, 'profile> FunctionLowerer<'m, 'ctx, 'profile> {
                 return self.materialize_constant_expr_pointer(pointer_ref);
             }
             bail!(
-                "non-null pointer constants other than GlobalValue or supported pointer cast/getelementptr constant expressions cannot be materialized"
+                "non-null pointer constants other than GlobalValue or supported pointer cast/getelementptr constant expressions cannot be materialized: {}",
+                pointer_value.print_to_string().to_string().trim()
             );
         }
 
@@ -20122,10 +20197,9 @@ fn aggregate_selection_at_indices(ty: BasicTypeEnum<'_>, indices: &[u32]) -> any
 }
 
 fn instruction_value_operands(instruction: InstructionValue<'_>) -> Vec<BasicValueEnum<'_>> {
-    let operand_count = match instruction.get_opcode() {
-        InstructionOpcode::Call => instruction.get_num_operands().saturating_sub(1),
-        _ => instruction.get_num_operands(),
-    };
+    // The callee is the last operand of a call. It counts as a use: for an indirect call it is
+    // an SSA value whose register must stay bound until the call has been lowered.
+    let operand_count = instruction.get_num_operands();
 
     (0..operand_count)
         .filter_map(|index| instruction_basic_operand(instruction, index))
@@ -20134,6 +20208,28 @@ fn instruction_value_operands(instruction: InstructionValue<'_>) -> Vec<BasicVal
 
 fn instruction_operand_value(instruction: InstructionValue<'_>, index: u32) -> anyhow::Result<BasicValueEnum<'_>> {
     instruction_basic_operand(instruction, index).with_context(|| format!("missing value operand {index}"))
+}
+
+// Whether the function asks for the size of an object anywhere. Offsets of GEPs are only
+// tracked for such functions.
+fn function_calls_objectsize(function: FunctionValue<'_>) -> bool {
+    function.get_basic_blocks().iter().any(|block| {
+        block.get_instructions().any(|instruction| {
+            if instruction.get_opcode() != InstructionOpcode::Call {
+                return false;
+            }
+            // SAFETY: `instruction` is a live call; the callee name is only read here.
+            unsafe {
+                let mut length = 0;
+                let name = amice_plugin::inkwell::llvm_sys::core::LLVMGetValueName2(
+                    LLVMGetCalledValue(instruction.as_value_ref()),
+                    &mut length,
+                );
+                !name.is_null()
+                    && std::slice::from_raw_parts(name.cast::<u8>(), length).starts_with(b"llvm.objectsize.")
+            }
+        })
+    })
 }
 
 // 是否存在会走 native bridge 的调用指令；用于决定是否预留 native_call ABI 寄存器跨度。
