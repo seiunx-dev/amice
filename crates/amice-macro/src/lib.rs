@@ -150,8 +150,29 @@ pub fn amice(args: TokenStream, input: TokenStream) -> TokenStream {
 
                 fn parse_function_annotations<'a>(&self, module: &mut amice_plugin::inkwell::module::Module<'a>, function: amice_plugin::inkwell::values::FunctionValue<'a>) -> anyhow::Result<#config_ty> {
                     let def_cfg = &self.default_config;
-                    let cfg = <#config_ty as crate::pass_registry::FunctionAnnotationsOverlay>::overlay_annotations(def_cfg, module, function);
-                    cfg
+                    let mut cfg = <#config_ty as crate::pass_registry::FunctionAnnotationsOverlay>::overlay_annotations(def_cfg, module, function)?;
+                    // Scoped builds: AMICE_FUNCTION_ALLOWLIST is a comma-separated list of
+                    // symbol substrings. With AMICE_FUNCTION_ALLOWLIST_CRATE set, the symbol
+                    // (legacy Rust mangling) must also belong to that crate's own namespace,
+                    // not to a dependency generic whose type arguments mention the crate.
+                    if let Ok(scope) = std::env::var("AMICE_FUNCTION_ALLOWLIST") {
+                        let symbol = function.get_name().to_string_lossy();
+                        let owned = std::env::var("AMICE_FUNCTION_ALLOWLIST_CRATE").map_or(true, |krate| {
+                            // `<krate::T as Trait>::f` starts with `_ZN<len>_$LT$krate..`.
+                            let trait_impl = symbol.strip_prefix("_ZN").is_some_and(|rest| {
+                                rest.trim_start_matches(|c: char| c.is_ascii_digit())
+                                    .strip_prefix("_$LT$")
+                                    .and_then(|rest| rest.strip_prefix(krate.as_str()))
+                                    .is_some_and(|rest| rest.starts_with(".."))
+                            });
+                            trait_impl
+                                || symbol.starts_with(&format!("_ZN{}{krate}", krate.len()))
+                                || symbol.starts_with(&format!("{krate}_"))
+                        });
+                        cfg.enable &= owned && scope.split(',').map(str::trim)
+                            .any(|part| !part.is_empty() && symbol.contains(part));
+                    }
+                    Ok(cfg)
                 }
             }
         }
