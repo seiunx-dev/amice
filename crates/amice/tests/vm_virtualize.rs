@@ -32982,3 +32982,56 @@ int main(void) {
         "a skipped function should keep its body and leave no thunk behind:\n{ir}"
     );
 }
+
+#[test]
+#[serial]
+fn test_vm_virtualize_reports_virtualized_functions() {
+    // Reading the frame address is not supported, so the second function is skipped.
+    let ir = r#"; ModuleID = 'vm_report'
+source_filename = "vm_report.ll"
+
+declare ptr @llvm.frameaddress.p0(i32)
+
+define i64 @vm_report_kept(i64 %a) {
+entry:
+  %sum = add i64 %a, 41
+  ret i64 %sum
+}
+
+define i64 @vm_report_skipped(i64 %a) {
+entry:
+  %frame = call ptr @llvm.frameaddress.p0(i32 0)
+  %has_frame = icmp ne ptr %frame, null
+  %one = zext i1 %has_frame to i64
+  %sum = add i64 %a, %one
+  ret i64 %sum
+}
+"#;
+    let harness = r#"#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+
+uint64_t vm_report_kept(uint64_t a);
+uint64_t vm_report_skipped(uint64_t a);
+
+int main(void) {
+    printf("%" PRIu64 " %" PRIu64 "\n", vm_report_kept(1), vm_report_skipped(1));
+    return 0;
+}
+"#;
+    std::fs::create_dir_all(output_dir()).expect("test output dir should be creatable");
+    let report = output_dir().join("vm_report.functions.txt");
+    let _ = std::fs::remove_file(&report);
+    let mut config = vm_virtualize_config();
+    config.vm_report_path = Some(report.to_string_lossy().into_owned());
+
+    let (stderr, _) = assert_virtualized_matches_baseline("vm_report", ir, harness, config);
+    assert!(
+        stderr.contains(r#"skip function "vm_report_skipped""#),
+        "the second function should be skipped:\n{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&report).expect("the report should be written"),
+        "vm_report_kept\n"
+    );
+}

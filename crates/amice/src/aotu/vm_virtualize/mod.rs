@@ -69,6 +69,8 @@ impl AmicePass for VmVirtualize {
             .collect::<Vec<_>>();
         let mut changed = false;
         let mut prepared_virtualizations = Vec::new();
+        let mut virtualized = Vec::new();
+        let mut report_path = None;
 
         for function in functions {
             if is_amice_vm_symbol(function) {
@@ -85,6 +87,8 @@ impl AmicePass for VmVirtualize {
             match prepare_virtualization(module, function, &cfg) {
                 Ok(prepared) => {
                     prepared_virtualizations.push(prepared);
+                    virtualized.push(function.get_name().to_string_lossy().into_owned());
+                    report_path = report_path.or(cfg.report_path);
                     changed = true;
                 },
                 Err(err) => {
@@ -95,6 +99,9 @@ impl AmicePass for VmVirtualize {
 
         if !prepared_virtualizations.is_empty() {
             apply_descriptor_virtualizations(module, prepared_virtualizations)?;
+            if let Some(path) = report_path {
+                report_virtualized(&path, &virtualized)?;
+            }
         }
 
         if changed {
@@ -103,6 +110,21 @@ impl AmicePass for VmVirtualize {
             Ok(PreservedAnalyses::All)
         }
     }
+}
+
+/// Append the names of the functions that were virtualized in this module to `path`, one
+/// per line. Modules are compiled in parallel, so each writes its names in a single call.
+fn report_virtualized(path: &Path, names: &[String]) -> anyhow::Result<()> {
+    use std::io::Write as _;
+
+    let mut text = names.join("\n");
+    text.push('\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .with_context(|| format!("failed to write the VM report {}", path.display()))
 }
 
 struct PreparedVirtualization<'ctx> {

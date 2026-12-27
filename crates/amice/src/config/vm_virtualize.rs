@@ -27,6 +27,9 @@ pub struct VmVirtualizeConfig {
     /// Rewrite a function that the translator rejects for a known reason, so that it fits
     /// the VM, and translate it again.
     pub rewrite_to_fit: bool,
+    /// File that receives the name of every function that was virtualized, one per line.
+    /// The names are appended, so one file can collect the report of a whole build.
+    pub report_path: Option<PathBuf>,
 }
 
 impl Default for VmVirtualizeConfig {
@@ -39,6 +42,7 @@ impl Default for VmVirtualizeConfig {
             dump_bytecode: false,
             dump_lowering: false,
             rewrite_to_fit: true,
+            report_path: None,
         }
     }
 }
@@ -73,6 +77,12 @@ impl EnvOverlay for VmVirtualizeConfig {
 
         if std::env::var("AMICE_VM_REWRITE_TO_FIT").is_ok() {
             self.rewrite_to_fit = bool_var("AMICE_VM_REWRITE_TO_FIT", self.rewrite_to_fit);
+        }
+
+        if let Ok(path) = std::env::var("AMICE_VM_REPORT_PATH") {
+            if !path.trim().is_empty() {
+                self.report_path = Some(PathBuf::from(path));
+            }
         }
     }
 }

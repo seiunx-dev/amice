@@ -166,6 +166,7 @@ $env:AMICE_VM_FLATTEN_SEED = "42"
 | AMICE_VM_DUMP_BYTECODE | 通过 debug 日志输出编码后的 VM bytecode                                                                          | false                     |
 | AMICE_VM_DUMP_LOWERING | 通过 debug 日志输出 LLVM IR 到 VM IR 的 lowering 结果                                                            | false                     |
 | AMICE_VM_REWRITE_TO_FIT | 翻译器因已知原因拒绝某个函数时（活跃值过多、调用参数超过 8 个、`llvm.ucmp`/`llvm.scmp`），先改写该函数再重新翻译；改写后仍不能翻译的函数保持原样 | true |
+| AMICE_VM_REPORT_PATH | 记录已虚拟化函数名的文件，每行一个。以追加方式写入，一次构建的所有模块可写入同一个文件；构建前请先删除旧文件 | 不写入 |
 
 ## 控制流平坦化
 
