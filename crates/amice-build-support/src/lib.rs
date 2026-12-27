@@ -179,6 +179,14 @@ pub fn cxx_build(probe: &LlvmProbe) -> cc::Build {
 /// against LLVM, including the Windows `opt`/`lld` selection driven by the
 /// consumer's `win-link-opt` / `win-link-lld` features.
 pub fn emit_llvm_link(probe: &LlvmProbe) {
+    println!("cargo:rerun-if-env-changed=AMICE_RESOLVE_HOST_LLVM");
+    // ELF pass plugins can resolve LLVM from the compiler that loads them.
+    // Avoid loading a second system LLVM alongside rustc's bundled LLVM.
+    // Opt-in while validating the Rust integration; other loaders keep the
+    // upstream linkage until their symbol exports have been verified.
+    if target_os() == "linux" && env::var_os("AMICE_RESOLVE_HOST_LLVM").is_some() {
+        return;
+    }
     let libdir = probe.libdir();
     println!("cargo:rustc-link-search=native={libdir}");
 
