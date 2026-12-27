@@ -9,10 +9,9 @@ use log::{error, info, warn};
 
 #[amice_plugin::plugin(name = "amice", version = "0.1.4", pre_code_gen_callback = pre_code_gen_callback)]
 fn plugin_registrar(builder: &mut amice_plugin::PassBuilder) {
-    if let Err(e) = env_logger::builder().try_init() {
-        warn!("amice init logger failed: {e:?}");
-        return;
-    }
+    // rustc registers the plugin for multiple codegen units in one process.
+    // A previously installed logger must not suppress pass registration.
+    let _ = env_logger::builder().try_init();
 
     info!(
         "amice plugin initializing, version: {}, author: {}, llvm-sys: {}.{}",
