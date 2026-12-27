@@ -45,7 +45,7 @@ use std::path::Path;
 #[amice(
     priority = 955,
     name = "VmVirtualize",
-    flag = AmicePassFlag::OptimizerLast | AmicePassFlag::FunctionLevel,
+    flag = AmicePassFlag::PipelineStart | AmicePassFlag::FunctionLevel,
     config = VmVirtualizeConfig,
 )]
 #[derive(Default)]
