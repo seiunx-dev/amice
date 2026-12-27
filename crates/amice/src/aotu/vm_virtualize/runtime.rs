@@ -165,6 +165,14 @@ pub fn emit_runtime<'ctx>(
         )?,
     };
 
+    // The interpreter becomes thousands of PHIs once LLVM promotes its registers,
+    // and TruncInstCombine then takes minutes per module. Leave it unoptimized.
+    let ctx = module.get_context();
+    for name in ["noinline", "optnone"] {
+        let attribute = ctx.create_enum_attribute(Attribute::get_named_enum_kind_id(name), 0);
+        dispatch.add_attribute(AttributeLoc::Function, attribute);
+    }
+
     Ok(RuntimeFunctions { dispatch })
 }
 
