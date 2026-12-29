@@ -144,7 +144,8 @@ impl LlvmProbe {
 }
 
 /// Build a [`cc::Build`] preconfigured to compile an LLVM C++ FFI shim:
-/// the LLVM include dir, C++17, `-fno-rtti` when LLVM lacks RTTI, warnings off.
+/// the LLVM include dir, C++17, `-fno-rtti` when the LLVM the plugin will run
+/// against lacks RTTI, warnings off.
 ///
 /// The caller adds `.file(...)` entries and calls `.compile(name)`.
 pub fn cxx_build(probe: &LlvmProbe) -> cc::Build {
@@ -163,7 +164,11 @@ pub fn cxx_build(probe: &LlvmProbe) -> cc::Build {
 
     // LLVM subclasses instantiated by the shim (for example ValueMap's
     // CallbackVH) must not reference typeinfo absent from a no-RTTI libLLVM.
-    if !probe.has_rtti() {
+    // A plugin that resolves LLVM from the compiler that loads it runs against
+    // that compiler's LLVM, not the probed one, and rustc's has no RTTI
+    // whatever `llvm-config --has-rtti` says about the probed copy.
+    println!("cargo:rerun-if-env-changed=AMICE_RESOLVE_HOST_LLVM");
+    if !probe.has_rtti() || resolves_host_llvm() {
         if is_msvc() {
             build.flag("/GR-");
         } else {
@@ -184,7 +189,7 @@ pub fn emit_llvm_link(probe: &LlvmProbe) {
     // Avoid loading a second system LLVM alongside rustc's bundled LLVM.
     // Opt-in while validating the Rust integration; other loaders keep the
     // upstream linkage until their symbol exports have been verified.
-    if target_os() == "linux" && env::var_os("AMICE_RESOLVE_HOST_LLVM").is_some() {
+    if resolves_host_llvm() {
         return;
     }
     let libdir = probe.libdir();
@@ -201,6 +206,12 @@ pub fn emit_llvm_link(probe: &LlvmProbe) {
     } else {
         println!("cargo:rustc-link-lib=dylib=LLVM");
     }
+}
+
+/// Whether the plugin leaves its LLVM symbols to the compiler that loads it
+/// (`AMICE_RESOLVE_HOST_LLVM`, ELF targets only).
+fn resolves_host_llvm() -> bool {
+    target_os() == "linux" && env::var_os("AMICE_RESOLVE_HOST_LLVM").is_some()
 }
 
 /// Resolve target os from `CARGO_CFG_TARGET_OS` (set by Cargo for build
