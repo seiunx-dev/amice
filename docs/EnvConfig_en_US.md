@@ -166,6 +166,7 @@ Source code: `crates/amice/src/aotu/vm_virtualize`
 | AMICE_VM_DUMP_LOWERING  | Dump LLVM IR to VM IR lowering through debug logs                                                 | false                           |
 | AMICE_VM_REWRITE_TO_FIT | Rewrite a function the translator rejects for a known reason (too many live values, a call with more than eight arguments, `llvm.ucmp`/`llvm.scmp`) and translate it again. A function that still does not fit is left unchanged | true |
 | AMICE_VM_REPORT_PATH | File that receives the name of every virtualized function, one per line. Names are appended, so one file collects the report of a whole build; delete it before the build | not written |
+| AMICE_VM_STAGE | Where in the pipeline the pass runs:<br/>- `pipeline-start` — before the optimiser and before the other passes, so the VM takes each function as the front end emitted it<br/>- `optimizer-last` — after the optimiser | pipeline-start |
 
 ## Control Flow Flattening
 

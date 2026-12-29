@@ -354,6 +354,8 @@ pub struct ObfuscationConfig {
     pub vm_dump_lowering: Option<bool>,
     pub vm_rewrite_to_fit: Option<bool>,
     pub vm_report_path: Option<String>,
+    /// `pipeline-start` or `optimizer-last`. See `apply_to_command` for the default here.
+    pub vm_stage: Option<String>,
 
     // Shuffle blocks
     pub shuffle_blocks: Option<bool>,
@@ -415,6 +417,7 @@ impl ObfuscationConfig {
             vm_dump_lowering: None,
             vm_rewrite_to_fit: None,
             vm_report_path: None,
+            vm_stage: None,
             shuffle_blocks: Some(false),
             split_basic_block: Some(false),
             split_basic_block_num: None,
@@ -485,6 +488,13 @@ impl ObfuscationConfig {
         set_env_bool!(cmd, "AMICE_VM_DUMP_LOWERING", self.vm_dump_lowering);
         set_env_bool!(cmd, "AMICE_VM_REWRITE_TO_FIT", self.vm_rewrite_to_fit);
         set_env_str!(cmd, "AMICE_VM_REPORT_PATH", self.vm_report_path);
+        // The plugin runs the VM pass at the start of the pipeline by default. Most tests
+        // here read the IR the pass emits, and the optimiser reshapes that IR when it runs
+        // afterwards, so the tests run the pass after the optimiser unless they ask otherwise.
+        // `AMICE_TEST_VM_STAGE=pipeline-start cargo test` runs them at the default stage
+        // instead; the tests that assert on the shape of the IR fail there.
+        let suite_stage = std::env::var("AMICE_TEST_VM_STAGE").unwrap_or_else(|_| "optimizer-last".to_string());
+        cmd.env("AMICE_VM_STAGE", self.vm_stage.as_deref().unwrap_or(&suite_stage));
 
         // Shuffle blocks
         set_env_bool!(cmd, "AMICE_SHUFFLE_BLOCKS", self.shuffle_blocks);

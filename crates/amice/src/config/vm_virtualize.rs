@@ -9,6 +9,30 @@ use log::warn;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Where in the optimisation pipeline the pass runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VmStage {
+    /// Before the optimiser and before every other obfuscation pass, so the VM takes each
+    /// function as the front end emitted it.
+    #[default]
+    PipelineStart,
+    /// After the optimiser, next to VmFlatten and MBA.
+    OptimizerLast,
+}
+
+impl std::str::FromStr for VmStage {
+    type Err = String;
+
+    fn from_str(stage: &str) -> Result<Self, Self::Err> {
+        match stage.trim() {
+            "pipeline-start" => Ok(Self::PipelineStart),
+            "optimizer-last" => Ok(Self::OptimizerLast),
+            other => Err(format!("expected `pipeline-start` or `optimizer-last`, got `{other}`")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VmVirtualizeConfig {
@@ -30,6 +54,9 @@ pub struct VmVirtualizeConfig {
     /// File that receives the name of every function that was virtualized, one per line.
     /// The names are appended, so one file can collect the report of a whole build.
     pub report_path: Option<PathBuf>,
+    /// Where in the optimisation pipeline the pass runs. It is one setting for the whole
+    /// module: a function annotation cannot change it.
+    pub stage: VmStage,
 }
 
 impl Default for VmVirtualizeConfig {
@@ -43,6 +70,7 @@ impl Default for VmVirtualizeConfig {
             dump_lowering: false,
             rewrite_to_fit: true,
             report_path: None,
+            stage: VmStage::default(),
         }
     }
 }
@@ -82,6 +110,13 @@ impl EnvOverlay for VmVirtualizeConfig {
         if let Ok(path) = std::env::var("AMICE_VM_REPORT_PATH") {
             if !path.trim().is_empty() {
                 self.report_path = Some(PathBuf::from(path));
+            }
+        }
+
+        if let Ok(stage) = std::env::var("AMICE_VM_STAGE") {
+            match stage.parse() {
+                Ok(stage) => self.stage = stage,
+                Err(err) => warn!("Ignoring invalid AMICE_VM_STAGE: {err}"),
             }
         }
     }

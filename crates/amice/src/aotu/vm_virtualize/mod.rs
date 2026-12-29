@@ -16,7 +16,7 @@ mod three_way_compare;
 mod translator;
 mod wide_call;
 
-use crate::config::{Config, VmVirtualizeConfig};
+use crate::config::{Config, VmStage, VmVirtualizeConfig};
 use crate::pass_registry::{AmiceFunctionPass, AmicePass, AmicePassFlag};
 use amice_llvm::inkwell2::{BuilderExt, FunctionExt, ModuleExt};
 use amice_llvm::{const_array, ptr_type};
@@ -48,18 +48,29 @@ use std::path::Path;
 #[amice(
     priority = 955,
     name = "VmVirtualize",
-    flag = AmicePassFlag::PipelineStart | AmicePassFlag::FunctionLevel,
+    flag = AmicePassFlag::PipelineStart | AmicePassFlag::OptimizerLast | AmicePassFlag::FunctionLevel,
     config = VmVirtualizeConfig,
 )]
 #[derive(Default)]
-pub struct VmVirtualize {}
+pub struct VmVirtualize {
+    /// The pass is installed at both stages it can run at and works only at the configured one.
+    runs_at_this_stage: bool,
+}
 
 impl AmicePass for VmVirtualize {
-    fn init(&mut self, cfg: &Config, _flag: AmicePassFlag) {
+    fn init(&mut self, cfg: &Config, flag: AmicePassFlag) {
         self.default_config = cfg.vm_virtualize.clone();
+        self.runs_at_this_stage = flag.contains(match cfg.vm_virtualize.stage {
+            VmStage::PipelineStart => AmicePassFlag::PipelineStart,
+            VmStage::OptimizerLast => AmicePassFlag::OptimizerLast,
+        });
     }
 
     fn do_pass(&self, module: &mut Module<'_>) -> anyhow::Result<PreservedAnalyses> {
+        if !self.runs_at_this_stage {
+            return Ok(PreservedAnalyses::All);
+        }
+
         // 先快照函数列表，再开始改写模块。后续会新增 wrapper/runtime/thunk，如果边遍历边插入，
         // 新增的 AMICE 内部函数可能被同一轮 pass 再次处理。
         let functions = module
